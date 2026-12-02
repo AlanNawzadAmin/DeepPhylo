@@ -14,21 +14,6 @@ from .memory import make_mem_hook
 from .pf_sdk.pf.modules import MSAEmbedder, _make_activation, seq2pairs
 
 
-@torch.compiler.disable
-def _apply_rope_no_trace(qkv, cos, sin):
-    """Wrap flash_attn rotary so dynamo doesn't trace into it (avoids graph-break
-    that corrupts DDP submodule outputs with bare ints).
-
-    flash_attn's triton kernel does `with torch.cuda.device(x.device.index):`,
-    which raises 'invalid argument to exchangeDevice' when device.index is None
-    (i.e. the tensor lives on bare 'cuda'). Force an explicit index in that
-    case — `.to('cuda:N')` is a no-op when the storage is already on cuda:N,
-    so this only fixes the metadata."""
-    if qkv.device.type == "cuda" and qkv.device.index is None:
-        qkv = qkv.to(f"cuda:{torch.cuda.current_device()}")
-    apply_rotary_emb_qkv_(qkv, cos, sin)
-
-
 # Strict-lower tril indices for n×n where n ≤ _TRIL_N_MAX. Calling
 # `torch.tril_indices(n, n, -1)` per forward forces dynamo to specialize the
 # graph on n (the meta op's output shape is data-dependent), so n drives
@@ -268,7 +253,8 @@ class RowAttenGated(nn.Module):
             # Apply RoPE — skip last position if it's the global token
             n_rope = L - 1 if self.has_global_token else L
             cos, sin = _rotary_freqs(n_rope, self.head_dim, r.device)
-            _apply_rope_no_trace(qkv[:, :n_rope], cos, sin)
+            rotated = apply_rotary_emb_qkv_(qkv[:, :n_rope], cos, sin)
+            qkv = torch.cat((rotated, qkv[:, n_rope:]), dim=1)
 
         q, k, v = qkv.unbind(dim=2)
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
